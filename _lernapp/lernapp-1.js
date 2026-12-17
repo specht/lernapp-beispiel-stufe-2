@@ -21,9 +21,9 @@
     var KEY_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
     var START_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$|^[a-z0-9]$/;
     var LEVEL_NAMES = {
-        0: 'Stufe 0: Bleibt auf dem Gerät',
-        1: 'Stufe 1: Privat gespeichert',
-        2: 'Stufe 2: Mit Rückmeldung an die Lehrkraft'
+        0: 'Stufe 0: Nur auf dem Gerät',
+        1: 'Stufe 1: Lernstand im Dashboard',
+        2: 'Stufe 2: Lernstand und Zahlen für die Lehrkraft'
     };
 
     var script = document.currentScript;
@@ -148,6 +148,7 @@
     function loginUrl() {
         var path = location.pathname + location.search;
         return app.dashboard + '/lernapp/login?app=' + encodeURIComponent(app.id) +
+            (app.test ? '&test=' + encodeURIComponent(app.test.commit) : '') +
             '&path=' + encodeURIComponent(path);
     }
 
@@ -237,6 +238,9 @@
         return a;
     }).then(function (a) {
         app = a;
+        // the test address (test-<id>): a version tried with the login and
+        // test data only; the test bar says so
+        if (!isPlainObject(app.test) || !/^[0-9a-f]{40}$/.test(app.test.commit || '')) app.test = null;
         return a.manifest;
     }, function () {
         return fetchJson(new URL('lernapp.json', root)).catch(function () { return null; });
@@ -244,7 +248,7 @@
         manifest = cleanManifest(m);
         if (app) {
             level = app.level;
-            prefix = 'lernapp:' + app.id + ':';
+            prefix = 'lernapp:' + (app.test ? 'test:' : '') + app.id + ':';
         } else if (isPlainObject(m)) {
             level = [0, 1, 2].indexOf(m.level) >= 0 ? m.level : null;
             if (typeof m.id === 'string') prefix = 'lernapp:' + m.id + ':';
@@ -270,6 +274,7 @@
         whenBodyReady(function () {
             addInfoButton();
             if (debug && !app) addDebugBar();
+            if (app && app.test) addTestBar(session.test || {});
         });
         return JSON.parse(JSON.stringify(info));
     });
@@ -385,7 +390,7 @@
         return readyPromise.then(function () {
             var e = levelAtLeast(2, 'result()');
             if (e) return fail(e);
-            if (!info.assignment) return fail('result() nur, wenn die App über eine Freischaltung geöffnet wurde (ready().assignment).');
+            if (!info.assignment) return fail('result() nur, wenn die App über eine Zuweisung geöffnet wurde (ready().assignment).');
             if (!isPlainObject(ergebnis) || typeof ergebnis.erledigt !== 'boolean') return fail('result() braucht »erledigt« (true oder false).');
             var error = checkValues(ergebnis, manifest.results, { erledigt: true });
             if (error) return fail('result(): ' + error + '.');
@@ -397,7 +402,7 @@
             }
             if (!token || info.role !== 'student') return;
             sendReport(false);
-            pendingReport = { kind: 'result', data: { freischaltung: params.get('freischaltung'), ergebnis: reported.result } };
+            pendingReport = { kind: 'result', data: { freischaltung: info.assignment.id, ergebnis: reported.result } };
             reportTimer = setTimeout(function () { sendReport(false); }, 2000);
         });
     }
@@ -466,7 +471,12 @@
         '.hinweis { background: var(--soft); border-radius: 8px; padding: 8px 10px; }',
         '.debug { position: fixed; left: 8px; top: 8px; z-index: 2147483000; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: calc(100vw - 16px); background: var(--bg); color: var(--fg); border: 1px dashed var(--muted); border-radius: 8px; padding: 6px 8px; font-size: 13px; }',
         '.debug select, .debug button { font: inherit; min-height: 32px; }',
-        '.debug pre { flex-basis: 100%; max-height: 40vh; overflow: auto; margin: 4px 0 0; white-space: pre-wrap; }'
+        '.debug pre { flex-basis: 100%; max-height: 40vh; overflow: auto; margin: 4px 0 0; white-space: pre-wrap; }',
+        '.test { position: fixed; left: max(8px, env(safe-area-inset-left)); top: max(8px, env(safe-area-inset-top)); z-index: 2147483000; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: calc(100vw - 16px); box-sizing: border-box; background: var(--bg); color: var(--fg); border: 2px dashed var(--muted); border-radius: 8px; padding: 6px 8px; font-size: 13px; box-shadow: 0 1px 4px rgba(0,0,0,.15); }',
+        '.test select, .test button { font: inherit; min-height: 32px; color: var(--fg); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; }',
+        '.test .leise { flex-basis: 100%; margin: 0; }',
+        '.test .mehr { display: contents; }',
+        '.test.klein .mehr { display: none; }'
     ].join('\n');
 
     function el(tag, attrs, text) {
@@ -660,7 +670,7 @@
         choice('Rolle', 'role', [['guest', 'Gast'], ['student', 'Schüler:in'], ['teacher', 'Lehrkraft']], info.role);
         choice('Farben', 'theme', [['', 'wie System'], ['light', 'hell'], ['dark', 'dunkel']], debugTheme || '');
         if (level === 2 || level === null) {
-            choice('Freischaltung', 'assignment', [['', 'direkt geöffnet'], ['1', 'über Freischaltung']], info.assignment ? '1' : '');
+            choice('Zuweisung', 'assignment', [['', 'direkt geöffnet'], ['1', 'über Zuweisung']], info.assignment ? '1' : '');
         }
         var show = el('button', { type: 'button' }, 'Stand und Meldungen');
         debugOut = el('pre', { hidden: '' });
@@ -676,6 +686,54 @@
         });
         bar.appendChild(clear);
         bar.appendChild(debugOut);
+        made.shadow.appendChild(bar);
+    }
+
+    // ---------- the test mode (test-<id>.<app domain>) ----------
+
+    // always visible while testing: what is tested, the role played, and
+    // the own test data; can be made small
+    function addTestBar(test) {
+        var made = makeHost(document.body);
+        var bar = el('div', { 'class': 'test', role: 'region', 'aria-label': 'Testmodus', 'data-testid': 'lernapp_test' });
+        var toggle = el('button', { type: 'button', 'aria-expanded': 'true', 'data-testid': 'lernapp_test_toggle' },
+                        'Testmodus' + (app.test.tag ? ' ' + app.test.tag : ''));
+        toggle.addEventListener('click', function () {
+            var small = bar.classList.toggle('klein');
+            toggle.setAttribute('aria-expanded', small ? 'false' : 'true');
+        });
+        bar.appendChild(toggle);
+        var more = el('span', { 'class': 'mehr' });
+        if (level >= 1) {
+            var select = el('select', { 'aria-label': 'Rolle im Test', 'data-testid': 'lernapp_test_rolle' });
+            [['schueler', 'als Schüler:in'], ['lehrkraft', 'als Lehrkraft']].forEach(function (o) {
+                var option = el('option', { value: o[0] }, o[1]);
+                if (o[0] === (test.rolle || 'schueler')) option.selected = true;
+                select.appendChild(option);
+            });
+            select.addEventListener('change', function () {
+                select.disabled = true;
+                api('PUT', 'test/role', { rolle: select.value }).then(function () { location.reload(); },
+                    function () { select.disabled = false; });
+            });
+            more.appendChild(select);
+            var del = el('button', { type: 'button', 'data-testid': 'lernapp_test_loeschen' }, 'Testdaten löschen');
+            del.addEventListener('click', function () {
+                if (del.getAttribute('data-sicher') !== '1') {
+                    del.setAttribute('data-sicher', '1');
+                    del.textContent = 'Wirklich löschen?';
+                    return;
+                }
+                del.disabled = true;
+                api('DELETE', 'test/data').then(function () { location.reload(); },
+                    function () { del.disabled = false; });
+            });
+            more.appendChild(del);
+            more.appendChild(el('p', { 'class': 'leise' }, 'Gespeichert wird nur in deinen Testdaten (nach 7 Tagen gelöscht).'));
+        } else {
+            more.appendChild(el('p', { 'class': 'leise' }, 'Diese Version speichert nichts im Dashboard.'));
+        }
+        bar.appendChild(more);
         made.shadow.appendChild(bar);
     }
 
