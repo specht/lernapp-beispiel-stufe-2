@@ -32,18 +32,34 @@
     var params = new URLSearchParams(location.search);
     var debug = params.has('lernapp-debug');
 
-    // the page's last errors: technical details of a report (»Fehler melden«)
+    // the page's last errors: technical details of a report (»Fehler
+    // melden«); on the platform each kind also goes to the app's teacher by
+    // itself, once per page view, without a name (sendErrors)
     var pageErrors = [];
-    function noteError(text) {
-        pageErrors.push(String(text).slice(0, 300));
+    var errorQueue = [];
+    var errorsSeen = {};
+    var ERRORS_PER_PAGE = 5;
+    function noteError(text, source) {
+        text = String(text).slice(0, 300);
+        source = source ? String(source).slice(0, 200) : '';
+        pageErrors.push(text + (source ? ' (' + source + ')' : ''));
         if (pageErrors.length > 5) pageErrors.shift();
+        var key = text + '|' + source;
+        if (errorsSeen[key] || Object.keys(errorsSeen).length >= ERRORS_PER_PAGE) return;
+        errorsSeen[key] = true;
+        errorQueue.push({ text: text, quelle: source });
+        sendErrors();
     }
     window.addEventListener('error', function (e) {
-        noteError((e.message || 'Fehler') + (e.filename ? ' (' + e.filename.replace(/^.*\//, '') + ':' + e.lineno + ')' : ''));
+        // not from the app: browser extensions, scripts of other sites
+        if (e.filename && e.filename.indexOf(location.origin + '/') !== 0) return;
+        if (!e.filename && (!e.message || e.message === 'Script error.')) return;
+        if (/ResizeObserver loop/.test(e.message || '')) return;
+        noteError(e.message || 'Fehler', e.filename ? e.filename.slice(location.origin.length) + ':' + e.lineno + ':' + e.colno : '');
     });
     window.addEventListener('unhandledrejection', function (e) {
         var r = e.reason;
-        noteError('Promise: ' + (r && r.message ? r.message : String(r)));
+        noteError('Promise: ' + (r && r.message ? r.message : String(r)), '');
     });
 
     // ---------- small helpers ----------
@@ -80,6 +96,47 @@
         document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
     }
 
+    // no flicker at the start: included in <head> (as the guide says), the
+    // page's content stays hidden until ready() is settled – or the browser
+    // went to the login – and shows at once with what the app built by then.
+    // A start that takes longer than 0.4 s shows a quiet bar at the top, over
+    // the page (nothing moves); after eight seconds the page shows anyway.
+    var START_BAR_AFTER = 400;
+    var START_SHOW_AFTER = 8000;
+    var startStyle = null;
+    var startBar = null;
+    function showPage() {
+        if (startStyle && startStyle.parentNode) startStyle.parentNode.removeChild(startStyle);
+        if (startBar && startBar.parentNode) startBar.parentNode.removeChild(startBar);
+        startStyle = null;
+        startBar = null;
+    }
+    function addStartBar() {
+        if (!startStyle || startBar) return;
+        // its own element with a shadow root: the app's styles don't reach it
+        startBar = document.createElement('lernapp-startet');
+        startBar.setAttribute('role', 'progressbar');
+        startBar.setAttribute('aria-label', 'Die App startet');
+        startBar.setAttribute('data-testid', 'lernapp_startet');
+        startBar.style.cssText = 'display: block; position: fixed; top: 0; left: 0; right: 0; height: 3px; ' +
+            'overflow: hidden; visibility: visible; pointer-events: none; z-index: 2147483647;';
+        var shadow = startBar.attachShadow ? startBar.attachShadow({ mode: 'open' }) : startBar;
+        shadow.innerHTML = '<style>' +
+            '.lauf { position: absolute; top: 0; bottom: 0; left: -30%; width: 30%; border-radius: 2px; ' +
+            'background: #8a94a3; opacity: 0.8; animation: lauf 1.4s ease-in-out infinite; }' +
+            '@keyframes lauf { from { left: -30%; } to { left: 100%; } }' +
+            '@media (prefers-reduced-motion: reduce) { .lauf { animation: none; left: 0; width: 100%; opacity: 0.4; } }' +
+            '</style><div class="lauf"></div>';
+        document.body.appendChild(startBar);
+    }
+    if (!document.body && document.head) {
+        startStyle = document.createElement('style');
+        startStyle.textContent = 'body { visibility: hidden !important; }';
+        document.head.appendChild(startStyle);
+        setTimeout(function () { if (startStyle) whenBodyReady(addStartBar); }, START_BAR_AFTER);
+        setTimeout(showPage, START_SHOW_AFTER);
+    }
+
     // as early as possible, so the page doesn't flash in the wrong colours
     var debugTheme = debug ? storageGet('sessionStorage', 'lernapp-debug:theme') : null;
     setTheme(debugTheme || systemTheme());
@@ -88,9 +145,9 @@
 
     // the parts of lernapp.json the script needs, checked
     function cleanManifest(m) {
-        var out = { feedback: 'anonym', starts: [], settings: [], teacher_view: [], results: [] };
+        var out = { feedback: 'mit_namen', starts: [], settings: [], teacher_view: [], results: [] };
         if (!isPlainObject(m)) return out;
-        if (['anonym', 'mit_namen'].indexOf(m.feedback) >= 0) out.feedback = m.feedback;
+        if (['mit_namen', 'anonym'].indexOf(m.feedback) >= 0) out.feedback = m.feedback;
         if (Array.isArray(m.starts)) {
             out.starts = m.starts.filter(function (s) {
                 return isPlainObject(s) && typeof s.id === 'string' && START_PATTERN.test(s.id);
@@ -160,12 +217,10 @@
     var problem = null;      // a message for the info panel
     var reported = { report: null, result: null };
 
-    // feedback: a level 0 app open without a login gets one to send a report
-    function loginUrl(feedback) {
+    function loginUrl() {
         var path = location.pathname + location.search;
         return app.dashboard + '/lernapp/login?app=' + encodeURIComponent(app.id) +
             (app.test ? '&test=' + encodeURIComponent(app.test.commit) : '') +
-            (feedback ? '&melden=1' : '') +
             '&path=' + encodeURIComponent(path);
     }
 
@@ -182,6 +237,15 @@
         return fetchJson(app.dashboard + '/api/lernapp/v1/' + path, options);
     }
 
+    // errors the page ran into, to the app's teacher (no name; once ready()
+    // is there, with a login – locally nothing is sent)
+    function sendErrors() {
+        if (!info || !app || !token) return;
+        while (errorQueue.length) {
+            api('PUT', 'fehler', errorQueue.shift(), true).catch(function () { /* nothing to do */ });
+        }
+    }
+
     // the token comes back from the dashboard in the fragment
     function takeTokenFromFragment() {
         var hash = location.hash.replace(/^#/, '');
@@ -193,6 +257,9 @@
         history.replaceState(history.state, '', location.pathname + location.search + (rest ? '#' + rest : ''));
         if (t && /^[0-9A-Za-z]{16,64}$/.test(t)) {
             storageSet('sessionStorage', prefix + 'token', t);
+            // the host's login page counts its tries (a cookie that doesn't
+            // stay): this one arrived
+            try { sessionStorage.removeItem('lernapp-anmelden'); } catch (e) { /* nothing kept */ }
             return true;
         }
         return false;
@@ -210,13 +277,10 @@
         return true;
     }
 
+    // on the platform every app needs the dashboard's login (all levels)
     function startOnline() {
-        var needsLogin = level >= 1 || !app.open_without_login;
-        var guest = { role: 'guest', first_name: null, theme: systemTheme() };
         var fresh = takeTokenFromFragment();
         token = storageGet('sessionStorage', prefix + 'token');
-        // open without a login: logged in only to send a report
-        if (!needsLogin && !token) return Promise.resolve(guest);
         if (!token) {
             if (goLogin()) return new Promise(function () {});
             return Promise.resolve(null);
@@ -230,7 +294,6 @@
             if (error.status === 401) {
                 storageSet('sessionStorage', prefix + 'token', null);
                 token = null;
-                if (!needsLogin) return guest;
                 if (!fresh && goLogin()) return new Promise(function () {});
                 problem = problem || 'Die Anmeldung über das Dashboard hat nicht geklappt.';
                 return null;
@@ -289,6 +352,8 @@
             settings: isPlainObject(session.settings) ? session.settings : defaultSettings(manifest)
         };
         setTheme(info.theme);
+        // what went wrong before
+        sendErrors();
         whenBodyReady(function () {
             addInfoButton();
             if (debug && !app) addDebugBar();
@@ -303,6 +368,8 @@
         });
         return JSON.parse(JSON.stringify(info));
     });
+    // before the app's own handlers: what they build comes in the same frame
+    readyPromise.then(showPage, showPage);
 
     // ---------- the state ----------
 
@@ -580,6 +647,10 @@
         if (info.first_name) {
             panel.appendChild(el('p', { 'class': 'leise' }, 'Die App kennt deinen Vornamen, um dich anzusprechen. Sie speichert ihn nicht.'));
         }
+        if (app) {
+            panel.appendChild(el('p', { 'class': 'leise', 'data-testid': 'lernapp_nutzung_hinweis' },
+                'Die Lehrkraft der App sieht, wie viele Schüler:innen sie je Woche öffnen, und Programmfehler der App, beides ohne Namen.'));
+        }
         var settings = manifest.settings.filter(function (s) { return s.key in info.settings; });
         if (settings.length > 0) {
             panel.appendChild(el('p', {}, 'Einstellungen:'));
@@ -688,9 +759,9 @@
         return lines.join('\n');
     }
 
-    // sends a report: true once it arrived; without a login (level 0 open
-    // without it, or the token ran out) first the login, and the platform's
-    // form comes back with the report as it was
+    // sends a report: true once it arrived; when the login ran out, first
+    // the login again, and the platform's form comes back with the report
+    // as it was
     function sendFeedback(text, view, technical) {
         var payload = { text: text };
         var details = feedbackDetails(view, technical);
@@ -701,7 +772,7 @@
         }
         function viaLogin() {
             storageSet('sessionStorage', prefix + 'feedback', JSON.stringify({ text: text, view: view || '', details: !!technical }));
-            location.replace(loginUrl(true));
+            location.replace(loginUrl());
             return new Promise(function () {});
         }
         if (!token) return viaLogin();
@@ -743,7 +814,7 @@
             zu.addEventListener('click', function () { close(false); });
             kopf.appendChild(zu);
             panel.appendChild(kopf);
-            if (o.afterLogin) panel.appendChild(el('p', { 'class': 'hinweis' }, 'Du bist jetzt angemeldet. Schau die Meldung noch einmal an und sende sie.'));
+            if (o.afterLogin) panel.appendChild(el('p', { 'class': 'hinweis' }, 'Du bist wieder angemeldet. Schau die Meldung noch einmal an und sende sie.'));
             var named = manifest.feedback === 'mit_namen';
             panel.appendChild(el('p', { 'data-testid': 'lernapp_melden_wer' },
                 'Die Meldung geht an die Lehrkraft, die die App gemacht hat' +
